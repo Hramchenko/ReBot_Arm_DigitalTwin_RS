@@ -612,6 +612,13 @@ QoS：RELIABLE，depth 10
 
 说明：单关节 MIT 模式 raw command。`<joint>` 可为 `joint1` 到 `joint6`。
 
+字段语义（本 fork）：`pos` 为平滑参考的新目标，`vel` 为该关节的速度上限；`kp`/`kd` 为
+**逐关节覆盖**——正值在该 low-level 流存续期间覆盖驱动器为该关节配置的增益，`0`（或
+非有限值）表示"不覆盖，沿用驱动器配置"（默认构造的消息全是零，因此不会意外卸掉
+6.7 kg 手臂的刚度）；`tau` 为**加到驱动器重力前馈上的力矩增量**（有上限钳制）。流被
+重置（新流、pos_vel 流、leader 遥操作、safe home）时覆盖即失效；leader 遥操作和其它
+模式始终使用驱动器自身的增益。
+
 示例：
 
 ```bash
@@ -667,7 +674,9 @@ rebotarm_msgs/msg/JointMitCmd
 
 QoS：RELIABLE，depth 10
 
-说明：夹爪 MIT 模式 raw command。
+说明：夹爪 MIT 模式 raw command。`pos` 为目标，`vel` 为速度上限；`kp`/`kd` 语义与关节
+相同（正值逐流覆盖，零沿用驱动器配置）；`tau` 字段对夹爪**不生效**（夹爪的力矩路径
+属于 assist 逻辑）。
 
 ### `/rebot_arm_rs/gripper/cmd/pos_vel`
 

@@ -32,6 +32,34 @@ _SAFE_HOME_TOLERANCE_RAD = np.deg2rad(2.0)
 _SAFE_HOME_VELOCITY_TOLERANCE_RAD_S = 0.15
 _GRIPPER_ASSIST_TORQUE_MAX_NM = 0.08
 _GRIPPER_ASSIST_LIMIT_MARGIN_RAD = 0.12
+# Client MIT gain overrides carried on the cmd/mit topic are clamped to these
+# ceilings. The kp/kd caps are far above anything the driver configures; the
+# tau cap bounds the ADDITION to the driver's gravity feed-forward (motor
+# peaks: RS06 36 N.m on J1-J3, RS00 14 N.m on J4-J6 — 10 N.m sits well under
+# both on purpose).
+_MAX_STREAM_KP = 1000.0
+_MAX_STREAM_KD = 100.0
+_MAX_STREAM_TAU_ADD_NM = 10.0
+
+
+def _stream_gain_override(value: float, cap: float) -> float:
+    """A per-joint MIT gain from a cmd/mit message, or NaN to keep the driver's own.
+
+    kp=0 / kd=0 mean "no override", NOT "zero stiffness": zeros are what a
+    default-constructed JointMitCmd carries, and zero stiffness on this arm is
+    a dropped arm. Non-finite values are treated the same way. Anything
+    positive is clamped to ``cap``.
+    """
+    if not np.isfinite(value) or value <= 0.0:
+        return np.nan
+    return float(np.clip(value, 0.0, cap))
+
+
+def _stream_tau_override(tau: float) -> float:
+    """A feed-forward torque ADDITION from a cmd/mit message, clamped, 0.0 = none."""
+    if not np.isfinite(tau):
+        return 0.0
+    return float(np.clip(tau, -_MAX_STREAM_TAU_ADD_NM, _MAX_STREAM_TAU_ADD_NM))
 
 
 def _locked(method):
@@ -217,6 +245,18 @@ class HardwareManager:
             len(self.joint_names), dtype=np.float64
         )
         self._mit_stream_last_time = time.perf_counter()
+        # Per-joint MIT overrides carried by the cmd/mit stream: NaN = keep the
+        # driver's configured gain for that joint, the tau entry is an ADDITION
+        # to the driver's gravity feed-forward (0.0 = none). Set by
+        # send_joint_mit_cmd from the topic's kp/kd/tau fields; cleared whenever
+        # another authority (pos_vel stream, leader teleop, trajectory, safe
+        # home) takes over the reference. Zero gains request no override — see
+        # _stream_gain_override.
+        self._mit_stream_kp = np.full(len(self.joint_names), np.nan, dtype=np.float64)
+        self._mit_stream_kd = np.full(len(self.joint_names), np.nan, dtype=np.float64)
+        self._mit_stream_tau = np.zeros(len(self.joint_names), dtype=np.float64)
+        self._mit_gripper_kp: float | None = None
+        self._mit_gripper_kd: float | None = None
         self._mit_gripper_target: float | None = None
         self._mit_gripper_vlim = _DEFAULT_GRIPPER_POS_VEL_VLIM_RAD_S
 
@@ -505,6 +545,7 @@ class HardwareManager:
             self._mit_stream_target = None
             self._mit_stream_velocity.fill(0.0)
             self._mit_stream_acceleration.fill(0.0)
+            self._clear_mit_stream_overrides()
             self._mit_gripper_target = None
             if self.has_gripper:
                 self._hold_gripper_current_locked()
@@ -575,12 +616,22 @@ class HardwareManager:
             self._mit_stream_velocity.fill(0.0)
             self._mit_stream_acceleration.fill(0.0)
             self._mit_stream_last_time = time.perf_counter()
+            # A fresh stream starts with the driver's own gains: overrides belong
+            # to the stream that set them, not to whatever runs next.
+            self._clear_mit_stream_overrides()
         self._mit_stream_target[index] = float(pos)
         self._mit_stream_vlim[index] = self._safe_positive_limit(
             vel,
             default=_DEFAULT_JOINT_POS_VEL_VLIM_RAD_S,
             maximum=_MAX_JOINT_POS_VEL_VLIM_RAD_S,
         )
+        # The topic's kp/kd/tau are honoured per joint: positive gains override
+        # that joint's configured gain for as long as this stream runs, and tau
+        # adds to the driver's gravity feed-forward, clamped. Zeros and NaN keep
+        # the driver's values (a default-constructed message is all zeros).
+        self._mit_stream_kp[index] = _stream_gain_override(kp, _MAX_STREAM_KP)
+        self._mit_stream_kd[index] = _stream_gain_override(kd, _MAX_STREAM_KD)
+        self._mit_stream_tau[index] = _stream_tau_override(tau)
         self.set_state_machine("LOWLEVEL_STREAMING")
 
     @_locked
@@ -592,6 +643,9 @@ class HardwareManager:
     ) -> None:
         index = self._joint_index(joint_name)
         self._begin_lowlevel_streaming("pos_vel")
+        # A different low-level mode owns the bus: the mit-stream's gain
+        # overrides must not survive into it.
+        self._clear_mit_stream_overrides()
         if self._lowlevel_pos_target is None:
             self._lowlevel_pos_target = np.array(
                 self._arm_group.get_positions(request_feedback=True),
@@ -827,6 +881,49 @@ class HardwareManager:
 
     def gravity_compensation_fault(self) -> str:
         return self._gravity_comp_fault
+
+    def _clear_mit_stream_overrides(self) -> None:
+        """Forget the cmd/mit gain/tau overrides: another authority owns the stream.
+
+        Called wherever the low-level stream is reset — a fresh stream, a
+        pos_vel stream, the leader teleop, safe home — so a stale client gain
+        can never outlive the stream that set it.
+        """
+        self._mit_stream_kp.fill(np.nan)
+        self._mit_stream_kd.fill(np.nan)
+        self._mit_stream_tau.fill(0.0)
+        self._mit_gripper_kp = None
+        self._mit_gripper_kd = None
+
+    def _stream_mit_gains(self, leader_following: bool):
+        """(kp, kd, tau_add) for the 125 Hz MIT send.
+
+        The cmd/mit stream's per-joint overrides apply only while THAT stream
+        is the live reference (mode "mit", a target set, no leader teleop);
+        every other mode — leader teleop above all — keeps the driver's own
+        gains, and tau_add is zero so the send carries the gravity feed-forward
+        alone.
+        """
+        group_kp = (
+            np.asarray(self._leader_mit_kp, dtype=np.float64)
+            if leader_following
+            else np.asarray(getattr(self._arm_group, "_mit_kp"), dtype=np.float64)
+        )
+        group_kd = (
+            np.asarray(self._leader_mit_kd, dtype=np.float64)
+            if leader_following
+            else np.asarray(getattr(self._arm_group, "_mit_kd"), dtype=np.float64)
+        )
+        streaming = (
+            not leader_following
+            and self.mode == "mit"
+            and self._mit_stream_target is not None
+        )
+        if not streaming:
+            return group_kp, group_kd, np.zeros_like(group_kp)
+        kp = np.where(np.isnan(self._mit_stream_kp), group_kp, self._mit_stream_kp)
+        kd = np.where(np.isnan(self._mit_stream_kd), group_kd, self._mit_stream_kd)
+        return kp, kd, self._mit_stream_tau
 
     def _gravity_comp_torque(self, q: np.ndarray) -> np.ndarray:
         q_for_model = q * self._gravity_comp_joint_direction
@@ -1195,6 +1292,13 @@ class HardwareManager:
             maximum=_MAX_GRIPPER_POS_VEL_VLIM_RAD_S,
         )
         self._gripper_target_position = None
+        # Same semantics as the arm joints: positive kp/kd override the gripper's
+        # configured gains for this stream, zeros keep them. tau is NOT applied
+        # to the gripper — its torque path belongs to the assist logic.
+        gripper_kp = _stream_gain_override(kp, _MAX_STREAM_KP)
+        gripper_kd = _stream_gain_override(kd, _MAX_STREAM_KD)
+        self._mit_gripper_kp = None if np.isnan(gripper_kp) else gripper_kp
+        self._mit_gripper_kd = None if np.isnan(gripper_kd) else gripper_kd
 
     @_locked
     def send_gripper_pos_vel_cmd(self, pos: float, vlim: float) -> None:
@@ -1433,6 +1537,10 @@ class HardwareManager:
                 tau_ff = self._gravity_comp_torque(
                     self._cached_arm_position.copy()
                 )
+                # Compose the MIT gains: the cmd/mit stream's per-joint
+                # overrides where the client set them, the driver's own gains
+                # everywhere else (and always for the leader teleop).
+                kp_cmd, kd_cmd, tau_add = self._stream_mit_gains(leader_following)
                 self._arm_group.send_mit(
                     self._endpos_ctrl._q_target,
                     # Official RS teleoperation uses v_des=0. Differentiating
@@ -1441,11 +1549,9 @@ class HardwareManager:
                     # velocity remains available on the diagnostic topic.
                     vel=(np.zeros_like(self._endpos_ctrl._qd_target) if leader_following
                          else self._endpos_ctrl._qd_target),
-                    kp=(self._leader_mit_kp if leader_following
-                        else getattr(self._arm_group, "_mit_kp")),
-                    kd=(self._leader_mit_kd if leader_following
-                        else getattr(self._arm_group, "_mit_kd")),
-                    tau=tau_ff,
+                    kp=kp_cmd,
+                    kd=kd_cmd,
+                    tau=tau_ff + tau_add,
                 )
             else:
                 self._arm_group.send_pos_vel(
@@ -1458,8 +1564,10 @@ class HardwareManager:
                 else:
                     self._gripper_group.send_mit(
                         np.array([self._endpos_ctrl._gripper_target]),
-                        kp=self._gripper_mit_kp,
-                        kd=self._gripper_mit_kd,
+                        kp=(self._gripper_mit_kp if self._mit_gripper_kp is None
+                            else self._mit_gripper_kp),
+                        kd=(self._gripper_mit_kd if self._mit_gripper_kd is None
+                            else self._mit_gripper_kd),
                     )
         finally:
             self._cmd_lock.release()
@@ -1550,6 +1658,10 @@ class HardwareManager:
         self._teleop_lease.sample(session, seq, sampled_at)
         self._mit_stream_target = np.array(target)
         self._mit_stream_vlim.fill(speed)
+        # The leader owns the reference now: drop any client gain overrides the
+        # browser stream may have left behind (the send uses the leader's own
+        # gains while it does — this keeps them from resuming afterwards).
+        self._clear_mit_stream_overrides()
         if gripper is not None:
             self._mit_gripper_target = float(gripper)
             self._mit_gripper_vlim = min(speed * 6, self._leader_gripper_velocity_limit)
@@ -1562,6 +1674,7 @@ class HardwareManager:
         self._lowlevel_pos_target = None
         self._mit_stream_velocity.fill(0)
         self._mit_stream_acceleration.fill(0)
+        self._clear_mit_stream_overrides()
         self._endpos_ctrl._q_target[:] = self._cached_arm_position
         self._endpos_ctrl._qd_target[:] = 0
         self._mit_gripper_target = None

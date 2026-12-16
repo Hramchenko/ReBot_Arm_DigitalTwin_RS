@@ -347,6 +347,14 @@ class JointGroup:
             kp = self._mit_kp
         if kd is None:
             kd = self._mit_kd
+        # A scalar legal everywhere an array is: callers upstack hand in
+        # per-stream gain overrides, and a bare float here raised TypeError at
+        # float(kp[i]) — which their _control_loop_impl re-raises, killing the
+        # 125 Hz control-loop thread (the arm simply stopped being commanded).
+        vel = np.broadcast_to(np.asarray(vel, dtype=np.float64), (n,))
+        kp = np.broadcast_to(np.asarray(kp, dtype=np.float64), (n,))
+        kd = np.broadcast_to(np.asarray(kd, dtype=np.float64), (n,))
+        tau = np.broadcast_to(np.asarray(tau, dtype=np.float64), (n,))
 
         for i, jc in enumerate(self._jcfgs):
             try:

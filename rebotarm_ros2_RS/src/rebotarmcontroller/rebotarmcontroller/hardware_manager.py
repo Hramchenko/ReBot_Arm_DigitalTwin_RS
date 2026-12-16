@@ -255,8 +255,11 @@ class HardwareManager:
         self._mit_stream_kp = np.full(len(self.joint_names), np.nan, dtype=np.float64)
         self._mit_stream_kd = np.full(len(self.joint_names), np.nan, dtype=np.float64)
         self._mit_stream_tau = np.zeros(len(self.joint_names), dtype=np.float64)
-        self._mit_gripper_kp: float | None = None
-        self._mit_gripper_kd: float | None = None
+        # Per-joint gain override for the gripper's cmd/mit stream, as a ONE-ELEMENT
+        # ARRAY: group.send_mit indexes kp[i], and a scalar kills the 125 Hz loop
+        # (see send_gripper_mit_cmd).
+        self._mit_gripper_kp: np.ndarray | None = None
+        self._mit_gripper_kd: np.ndarray | None = None
         self._mit_gripper_target: float | None = None
         self._mit_gripper_vlim = _DEFAULT_GRIPPER_POS_VEL_VLIM_RAD_S
 
@@ -1295,10 +1298,21 @@ class HardwareManager:
         # Same semantics as the arm joints: positive kp/kd override the gripper's
         # configured gains for this stream, zeros keep them. tau is NOT applied
         # to the gripper — its torque path belongs to the assist logic.
+        # The override is stored as a ONE-ELEMENT ARRAY: the 125 Hz send goes
+        # through group.send_mit, which indexes kp[i] per joint, and a scalar
+        # here raised TypeError in that timing loop — their _control_loop_impl
+        # re-raises, so the whole control-loop THREAD died on the first gripper
+        # stream with positive gains and the arm stopped being commanded at all
+        # (it read as 2-5 s jerks: each re-engage restarted the loop, the next
+        # gripper publish killed it again).
         gripper_kp = _stream_gain_override(kp, _MAX_STREAM_KP)
         gripper_kd = _stream_gain_override(kd, _MAX_STREAM_KD)
-        self._mit_gripper_kp = None if np.isnan(gripper_kp) else gripper_kp
-        self._mit_gripper_kd = None if np.isnan(gripper_kd) else gripper_kd
+        self._mit_gripper_kp = (
+            None if np.isnan(gripper_kp) else np.array([gripper_kp], dtype=np.float64)
+        )
+        self._mit_gripper_kd = (
+            None if np.isnan(gripper_kd) else np.array([gripper_kd], dtype=np.float64)
+        )
 
     @_locked
     def send_gripper_pos_vel_cmd(self, pos: float, vlim: float) -> None:
@@ -1547,8 +1561,7 @@ class HardwareManager:
                     # a 60 Hz position staircase at 125 Hz creates alternating
                     # velocity pulses and Kd*v_des torque kicks. Reference
                     # velocity remains available on the diagnostic topic.
-                    vel=(np.zeros_like(self._endpos_ctrl._qd_target) if leader_following
-                         else self._endpos_ctrl._qd_target),
+                    vel=np.zeros_like(self._endpos_ctrl._qd_target),
                     kp=kp_cmd,
                     kd=kd_cmd,
                     tau=tau_ff + tau_add,
